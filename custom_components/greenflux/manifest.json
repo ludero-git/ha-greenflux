@@ -1,8 +1,11 @@
 {
     "codeowners": [
-        "@pieterjvt"
+        "@pieterjvt",
+        "@MelchMwoan",
+        "ludero-git"
     ],
     "config_flow": true,
+    "dependencies": ["http", "webhook"],
     "documentation": "https://github.com/ludero-git/ha-greenflux",
     "domain": "greenflux",
     "integration_type": "hub",
@@ -10,5 +13,5 @@
     "issue_tracker": "https://github.com/ludero-git/ha-greenflux/issues",
     "name": "GreenFlux",
     "requirements": [],
-    "version": "0.1.1"
+    "version": "0.2.0b1"
 }

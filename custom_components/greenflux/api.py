@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import quote, urlparse
+from homeassistant.helpers.storage import Store
 from homeassistant.util.json import json_loads
 
-from aiohttp import ClientError, ClientResponseError, ClientSession
+from aiohttp import ClientError, ClientResponseError, ClientSession, FormData
 
 from .const import (
     API_VERSION,
@@ -23,6 +25,7 @@ from .const import (
 REQUEST_TIMEOUT_SECONDS = 30
 BULK_REQUEST_TIMEOUT_SECONDS = 90
 DEFAULT_RATE_LIMIT_RETRY_SECONDS = 15 * 60
+MAX_LIVE_PAGES = 20
 
 
 class GreenFluxError(Exception):
@@ -74,6 +77,26 @@ class GreenFluxApiClient:
         self.api_url = normalize_api_url(api_url)
         self._token = token.strip()
         self._rate_limited_until = 0.0
+        self._rate_limit_attempt = 0
+        self._lock = asyncio.Lock()
+        self._cooldown_store: Store | None = None
+        self.request_counts: Counter[str] = Counter()
+        self.last_success: dict[str, str] = {}
+        self.rate_limit_count = 0
+
+    async def async_restore_cooldown(self, store: Store) -> None:
+        """Restore the deadline before the config entry makes requests."""
+        self._cooldown_store = store
+        saved = await store.async_load()
+        if isinstance(saved, dict) and isinstance(deadline := saved.get("until"), (int, float)):
+            self._rate_limited_until = time.monotonic() + max(0, deadline - time.time())
+            attempt = saved.get("attempt")
+            if isinstance(attempt, int) and 0 <= attempt <= 4 and deadline > time.time():
+                self._rate_limit_attempt = attempt
+
+    @property
+    def cooldown_seconds(self) -> float:
+        return max(0, self._rate_limited_until - time.monotonic())
 
     @property
     def host(self) -> str:
@@ -87,16 +110,46 @@ class GreenFluxApiClient:
         *,
         params: dict[str, Any] | None = None,
         json: dict[str, Any] | None = None,
+        data: Any = None,
         timeout: float = REQUEST_TIMEOUT_SECONDS,
     ) -> Any:
-        """Send one API request and normalize transport-level errors."""
-        remaining = self._rate_limited_until - time.monotonic()
+        """Serialize requests so a reported cooldown also gates other endpoints."""
+        async with self._lock:
+            payload = await self._send(method, path, params=params, json=json, data=data, timeout=timeout)
+            try:
+                _raise_for_application_error(payload)
+            except GreenFluxRateLimitError as err:
+                delay = await self._activate_rate_limit(err.retry_after)
+                raise GreenFluxRateLimitError(str(err), delay) from err
+            except GreenFluxApiError:
+                # The endpoint-specific caller handles other application responses.
+                return payload
+            self._rate_limit_attempt = 0
+            self.last_success[self._endpoint(path)] = datetime.now(timezone.utc).isoformat()
+            return payload
+
+    @staticmethod
+    def _endpoint(path: str) -> str:
+        return path.split("/")[3].casefold()
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None,
+        json: dict[str, Any] | None,
+        data: Any,
+        timeout: float,
+    ) -> Any:
+        remaining = self.cooldown_seconds
         if remaining > 0:
             raise GreenFluxRateLimitError(
                 f"GreenFlux rate limit cooldown is active for another {remaining:.0f} seconds.",
                 remaining,
             )
 
+        self.request_counts[self._endpoint(path)] += 1
         url = f"{self.api_url}{path}"
         headers = {
             "Authorization": f"Token {self._token}",
@@ -110,6 +163,7 @@ class GreenFluxApiClient:
                     headers=headers,
                     params=params,
                     json=json,
+                    data=data,
                 ) as response:
                     if response.status in {401, 403}:
                         raise GreenFluxAuthError("GreenFlux rejected the API token")
@@ -120,8 +174,8 @@ class GreenFluxApiClient:
                     if response.status == 429:
                         retry_after = _retry_after_seconds(
                             response.headers.get("Retry-After")
-                        ) or DEFAULT_RATE_LIMIT_RETRY_SECONDS
-                        self._activate_rate_limit(retry_after)
+                        )
+                        retry_after = await self._activate_rate_limit(retry_after)
                         raise GreenFluxRateLimitError(
                             f"GreenFlux rate limit reached. Retry after {retry_after:.0f} seconds.",
                             retry_after,
@@ -129,16 +183,22 @@ class GreenFluxApiClient:
                     try:
                         response.raise_for_status()
                     except ClientResponseError as err:
-                        text = (await response.text()).strip()
                         raise GreenFluxApiError(
-                            f"GreenFlux returned HTTP {response.status}: {text[:300]}"
+                            f"GreenFlux returned HTTP {response.status}"
                         ) from err
                     if response.status == 204:
                         return None
                     body = await response.read()
                     if not body.strip():
                         return None
-                    return await asyncio.to_thread(json_loads, body)
+                    payload = await asyncio.to_thread(json_loads, body)
+                    if isinstance(payload, dict) and str(payload.get("status_code")) == "2000" and (
+                        "rate limit" in str(payload.get("status_message", "")).casefold()
+                    ):
+                        retry_after = _retry_after_seconds(response.headers.get("Retry-After"))
+                        delay = await self._activate_rate_limit(retry_after)
+                        raise GreenFluxRateLimitError("GreenFlux reported a rate limit", delay)
+                    return payload
         except (
             GreenFluxAuthError,
             GreenFluxNotFoundError,
@@ -151,21 +211,19 @@ class GreenFluxApiClient:
         except ValueError as err:
             raise GreenFluxApiError("GreenFlux returned invalid JSON") from err
 
-    def _activate_rate_limit(self, retry_after: float | None) -> float:
-        """Apply a client-wide cooldown after GreenFlux reports a rate limit."""
-        delay = max(1.0, retry_after or DEFAULT_RATE_LIMIT_RETRY_SECONDS)
-        self._rate_limited_until = max(
-            self._rate_limited_until, time.monotonic() + delay
+    async def _activate_rate_limit(self, retry_after: float | None) -> float:
+        self.rate_limit_count += 1
+        delay = max(1.0, retry_after) if retry_after is not None else (
+            DEFAULT_RATE_LIMIT_RETRY_SECONDS * 2 ** self._rate_limit_attempt
         )
+        self._rate_limit_attempt = min(self._rate_limit_attempt + 1, 4)
+        self._rate_limited_until = max(self._rate_limited_until, time.monotonic() + delay)
+        if self._cooldown_store is not None:
+            await self._cooldown_store.async_save({
+                "until": time.time() + self.cooldown_seconds,
+                "attempt": self._rate_limit_attempt,
+            })
         return delay
-
-    def _raise_for_application_error(self, payload: Any) -> None:
-        """Raise an API error and activate cooldown for 2xx rate-limit replies."""
-        try:
-            _raise_for_application_error(payload)
-        except GreenFluxRateLimitError as err:
-            delay = self._activate_rate_limit(err.retry_after)
-            raise GreenFluxRateLimitError(str(err), delay) from err
 
     async def async_validate(self) -> None:
         """Validate credentials with the smallest charge-station list request."""
@@ -174,7 +232,7 @@ class GreenFluxApiClient:
             f"/api/{API_VERSION}/ChargeStations",
             params={"offset": 0, "limit": 1},
         )
-        self._raise_for_application_error(payload)
+        _raise_for_application_error(payload)
 
     async def async_get_charge_station(self, charger_id: str) -> dict[str, Any]:
         """Get one charge station for validation or an explicit lookup."""
@@ -182,7 +240,7 @@ class GreenFluxApiClient:
             "GET",
             f"/api/{API_VERSION}/ChargeStations/{quote(charger_id, safe='')}",
         )
-        self._raise_for_application_error(data)
+        _raise_for_application_error(data)
         return _unwrap_object(data)
 
     async def async_get_charge_stations(
@@ -202,7 +260,7 @@ class GreenFluxApiClient:
                 params=params,
                 timeout=BULK_REQUEST_TIMEOUT_SECONDS,
             )
-            self._raise_for_application_error(payload)
+            _raise_for_application_error(payload)
             page = _unwrap_list(payload)
             stations.extend(item for item in page if isinstance(item, dict))
             if len(page) < limit:
@@ -218,7 +276,7 @@ class GreenFluxApiClient:
         """Get operational charge station notifications for a time range."""
         notifications: list[dict[str, Any]] = []
         offset = 0
-        while True:
+        for _ in range(MAX_LIVE_PAGES):
             payload = await self._request(
                 "GET",
                 f"/api/{API_VERSION}/chargestationnotifications",
@@ -229,12 +287,14 @@ class GreenFluxApiClient:
                     "limit": NOTIFICATION_LIMIT,
                 },
             )
-            self._raise_for_application_error(payload)
+            _raise_for_application_error(payload)
             page = _unwrap_list(payload)
             notifications.extend(item for item in page if isinstance(item, dict))
             if len(page) < NOTIFICATION_LIMIT:
                 break
             offset += len(page)
+        else:
+            raise GreenFluxApiError("GreenFlux live feed exceeded the pagination limit")
         return notifications
 
     async def async_get_meter_values(
@@ -245,7 +305,7 @@ class GreenFluxApiClient:
         """Get meter values for a short time range."""
         values: list[dict[str, Any]] = []
         offset = 0
-        while True:
+        for _ in range(MAX_LIVE_PAGES):
             payload = await self._request(
                 "GET",
                 f"/api/{API_VERSION}/metervalues",
@@ -256,7 +316,7 @@ class GreenFluxApiClient:
                     "limit": METER_VALUE_LIMIT,
                 },
             )
-            self._raise_for_application_error(payload)
+            _raise_for_application_error(payload)
             page = _unwrap_list(payload)
             if not page and isinstance(payload, dict) and isinstance(
                 payload.get("data"), dict
@@ -266,6 +326,8 @@ class GreenFluxApiClient:
             if len(page) < METER_VALUE_LIMIT:
                 break
             offset += len(page)
+        else:
+            raise GreenFluxApiError("GreenFlux live feed exceeded the pagination limit")
         return values
 
     async def async_find_recent_session_id(
@@ -391,6 +453,54 @@ class GreenFluxApiClient:
             )
         )
 
+    async def async_update_configuration(
+        self,
+        *,
+        charger_id: str,
+        key: str,
+        value: str,
+        reset_on_accepted: str = "",
+        retries: int = 0,
+        delay: int = 0,
+        description: str | None = None,
+    ) -> dict[str, Any]:
+        """Batch-update one charge station configuration key via CSV upload."""
+        for field_name, field_value in (
+            ("charger_id", charger_id),
+            ("key", key),
+            ("value", value),
+            ("reset_on_accepted", reset_on_accepted),
+        ):
+            if any(char in field_value for char in (";", "\r", "\n")):
+                raise GreenFluxApiError(f"Invalid delimiter character in {field_name}")
+        if reset_on_accepted not in {"", "OnIdle", "Immediate"}:
+            raise GreenFluxApiError("reset_on_accepted must be empty, OnIdle, or Immediate")
+        if not 0 <= retries <= 5:
+            raise GreenFluxApiError("retries must be between 0 and 5")
+        if not 0 <= delay <= 60:
+            raise GreenFluxApiError("delay must be between 0 and 60")
+
+        csv_body = (
+            "ChargeStationId;Key;Value;ResetOnAccepted;Retries;Delay\n"
+            f"{charger_id};{key};{value};{reset_on_accepted};{retries};{delay}\n"
+        )
+        form = FormData()
+        form.add_field(
+            "file",
+            csv_body.encode("utf-8"),
+            filename="configuration.csv",
+            content_type="text/csv",
+        )
+        params = {"description": description} if description else None
+        payload = await self._request(
+            "POST",
+            f"/api/{API_VERSION}/chargestationconfigurations/batch/update",
+            params=params,
+            data=form,
+        )
+        _raise_for_application_error(payload)
+        return _as_dict(payload)
+
     async def async_get_command_notification(
         self, evse_uid: str, notification_id: str
     ) -> dict[str, Any]:
@@ -400,7 +510,7 @@ class GreenFluxApiClient:
             f"/api/{API_VERSION}/remotecommands/"
             f"{quote(evse_uid, safe='')}/{quote(notification_id, safe='')}",
         )
-        self._raise_for_application_error(payload)
+        _raise_for_application_error(payload)
         return _as_dict(payload)
 
 
@@ -477,9 +587,7 @@ def _raise_for_application_error(payload: Any) -> None:
     message = payload.get("status_message") or payload.get("message") or "API error"
     rendered = f"GreenFlux returned status {status_code}: {message}"
     if "rate limit" in str(message).casefold():
-        raise GreenFluxRateLimitError(
-            rendered, DEFAULT_RATE_LIMIT_RETRY_SECONDS
-        )
+        raise GreenFluxRateLimitError("GreenFlux reported a rate limit", None)
     raise GreenFluxApiError(rendered)
 
 

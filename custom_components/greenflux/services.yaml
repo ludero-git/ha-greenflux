@@ -105,3 +105,51 @@ command_status:
       required: true
       selector:
         text:
+set_configuration:
+  fields:
+    config_entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: greenflux
+    charger_id:
+      required: true
+      selector:
+        text:
+    key:
+      required: true
+      selector:
+        text:
+    value:
+      required: true
+      selector:
+        text:
+    reset_on_accepted:
+      required: false
+      default: ""
+      selector:
+        select:
+          options:
+            - ""
+            - OnIdle
+            - Immediate
+    retries:
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 5
+          mode: box
+    delay:
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 60
+          mode: box
+    description:
+      required: false
+      selector:
+        text:

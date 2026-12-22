@@ -21,6 +21,8 @@ from .api import (
 )
 from .compat import update_failed
 from .const import (
+    CONF_METER_POLL_SECONDS,
+    CONF_NOTIFICATION_POLL_SECONDS,
     CONF_API_TOKEN,
     DOMAIN,
     INITIAL_NOTIFICATION_LOOKBACK,
@@ -33,7 +35,6 @@ from .const import (
     STATION_UPDATE_INTERVAL,
 )
 from .models import (
-    GreenFluxSocket,
     GreenFluxStation,
     SocketRuntimeState,
     apply_meter_values,
@@ -57,16 +58,19 @@ class GreenFluxStationCoordinator(
         config_entry: ConfigEntry,
         api: GreenFluxApiClient,
         charger_ids: set[str],
+        *,
+        push: bool = False,
     ) -> None:
         super().__init__(
             hass,
             _LOGGER,
             config_entry=config_entry,
             name=f"{NAME} charge stations",
-            update_interval=STATION_UPDATE_INTERVAL,
+            update_interval=None if push else STATION_UPDATE_INTERVAL,
         )
         self.api = api
         self.charger_ids = charger_ids
+        self._push = push
         self._store = Store(
             hass, 1, f"{DOMAIN}.stations.{config_entry.entry_id}",
             private=True,
@@ -74,6 +78,7 @@ class GreenFluxStationCoordinator(
         )
         self._cache_key = cache_key(api.api_url, config_entry.data[CONF_API_TOKEN])
         self._last_sync: datetime | None = None
+        self._push_snapshot_at: datetime | None = None
 
     def normalize_snapshot(
         self, raw_stations: list[dict[str, Any]], full: bool = True
@@ -151,15 +156,30 @@ class GreenFluxStationCoordinator(
 
     async def _save_cache(self, stations: dict[str, GreenFluxStation]) -> None:
         """Persist only configured stations and the last successful sync."""
-        await self._store.async_save({
+        await self._store.async_save(self._cache_data(stations))
+
+    def _cache_data(self, stations: dict[str, GreenFluxStation]) -> dict[str, Any]:
+        return {
             "key": self._cache_key,
             "last_sync": self._last_sync.isoformat() if self._last_sync else None,
             "stations": {
                 charger_id: dict(station.raw) for charger_id, station in stations.items()
             },
-        })
+        }
+
+    async def async_apply_stations(self, records: list[dict[str, Any]], timestamp: datetime) -> None:
+        """Apply a complete station snapshot for the registered entry."""
+        stations = await self.hass.async_add_executor_job(self.normalize_snapshot, records)
+        if self._push_snapshot_at is not None and timestamp <= self._push_snapshot_at:
+            return
+        self._push_snapshot_at = timestamp
+        self._last_sync = timestamp
+        self.async_set_updated_data(stations)
+        self._store.async_delay_save(lambda: self._cache_data(stations), 5)
 
     async def _async_update_data(self) -> dict[str, GreenFluxStation]:
+        if self._push:
+            return self.data or {}
         if not self.charger_ids:
             return {}
         started = datetime.now(timezone.utc)
@@ -195,7 +215,7 @@ class NotificationData:
 
 
 class GreenFluxNotificationCoordinator(DataUpdateCoordinator[NotificationData]):
-    """Poll bulk live feeds and derive fast-changing socket state."""
+    """Track one live feed independently of the other."""
 
     def __init__(
         self,
@@ -203,44 +223,57 @@ class GreenFluxNotificationCoordinator(DataUpdateCoordinator[NotificationData]):
         config_entry: ConfigEntry,
         api: GreenFluxApiClient,
         station_coordinator: GreenFluxStationCoordinator,
+        state: NotificationData,
+        *,
+        meters: bool = False,
+        push: bool = False,
     ) -> None:
         super().__init__(
             hass,
             _LOGGER,
             config_entry=config_entry,
-            name=f"{NAME} notifications",
-            update_interval=NOTIFICATION_UPDATE_INTERVAL,
+            name=f"{NAME} {'meter values' if meters else 'notifications'}",
+            update_interval=None if push else timedelta(seconds=config_entry.options.get(
+                CONF_METER_POLL_SECONDS if meters else CONF_NOTIFICATION_POLL_SECONDS,
+                NOTIFICATION_UPDATE_INTERVAL.total_seconds(),
+            )),
         )
         self.api = api
         self.station_coordinator = station_coordinator
-        self._state = NotificationData()
+        self._state = state
+        self._meters = meters
+        self._push = push
+        self.last_received: datetime | None = None
 
-    async def _async_update_data(self) -> NotificationData:
-        if not self.station_coordinator.charger_ids:
-            return self._state
-
-        sockets: dict[str, tuple[GreenFluxSocket, ...]] = {
+    def async_apply_records(self, records: list[dict[str, Any]]) -> None:
+        """Apply upstream data shared by polling and push."""
+        sockets = {
             charger_id: station.sockets
             for charger_id, station in (self.station_coordinator.data or {}).items()
         }
-        if not sockets:
+        apply = apply_meter_values if self._meters else apply_notifications
+        apply(records, self._state.states, sockets)
+        self.last_received = datetime.now(timezone.utc)
+
+    async def _async_update_data(self) -> NotificationData:
+        if self._push or not self.station_coordinator.data:
             return self._state
 
         now = datetime.now(timezone.utc)
-        if self._state.last_query_end is None:
-            start = now - INITIAL_NOTIFICATION_LOOKBACK
-        else:
-            start = self._state.last_query_end - NOTIFICATION_OVERLAP
-
-        meter_end = now - METER_VALUE_DELAY
-        if self._state.last_meter_query_end is None:
-            meter_start = meter_end - METER_VALUE_INITIAL_LOOKBACK
-        else:
-            meter_start = self._state.last_meter_query_end - METER_VALUE_OVERLAP
-
         try:
-            records = await self.api.async_get_charge_station_notifications(start, now)
-            meter_values = await self.api.async_get_meter_values(meter_start, meter_end)
+            if self._meters:
+                end = now - METER_VALUE_DELAY
+                last = self._state.last_meter_query_end
+                start = last - METER_VALUE_OVERLAP if last else end - METER_VALUE_INITIAL_LOOKBACK
+                records = await self.api.async_get_meter_values(max(start, end - timedelta(hours=71)), end)
+                self._state.last_meter_query_end = end
+            else:
+                last = self._state.last_query_end
+                start = last - NOTIFICATION_OVERLAP if last else now - INITIAL_NOTIFICATION_LOOKBACK
+                records = await self.api.async_get_charge_station_notifications(
+                    max(start, now - INITIAL_NOTIFICATION_LOOKBACK), now
+                )
+                self._state.last_query_end = now
         except GreenFluxAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except GreenFluxRateLimitError as err:
@@ -248,34 +281,5 @@ class GreenFluxNotificationCoordinator(DataUpdateCoordinator[NotificationData]):
         except GreenFluxError as err:
             raise UpdateFailed(str(err)) from err
 
-        selected = [
-            record
-            for record in records
-            if str(
-                record.get("charge_station_id")
-                or record.get("chargeStationId")
-                or ""
-            )
-            in self.station_coordinator.charger_ids
-        ]
-        selected_meter_values = [
-            record
-            for record in meter_values
-            if str(
-                record.get("charge_station_id")
-                or record.get("chargeStationId")
-                or ""
-            )
-            in self.station_coordinator.charger_ids
-        ]
-
-        apply_meter_values(selected_meter_values, self._state.states, sockets)
-        apply_notifications(selected, self._state.states, sockets)
-        self._state.last_query_end = now
-        self._state.last_meter_query_end = meter_end
-        _LOGGER.debug(
-            "Processed %d GreenFlux notifications and %d MeterValues for configured chargers",
-            len(selected),
-            len(selected_meter_values),
-        )
+        self.async_apply_records(records)
         return self._state

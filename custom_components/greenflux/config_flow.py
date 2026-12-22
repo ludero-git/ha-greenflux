@@ -38,6 +38,12 @@ from .const import (
     CONF_AUTO_CREATE,
     CONF_CHARGER_ID,
     CONF_PLATFORM_NUMBER,
+    CONF_UPDATE_MODE,
+    CONF_METER_POLL_SECONDS,
+    CONF_NOTIFICATION_POLL_SECONDS,
+    UPDATE_MODE_POLLING,
+    UPDATE_MODE_PUSH,
+    UPDATE_MODE_SHADOW,
     DOMAIN,
     SUBENTRY_TYPE_CHARGER,
 )
@@ -77,24 +83,30 @@ class GreenFluxConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         del config_entry
         return {SUBENTRY_TYPE_CHARGER: GreenFluxChargerSubentryFlow}
 
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> GreenFluxOptionsFlow:
+        return GreenFluxOptionsFlow()
+
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Configure a GreenFlux API platform."""
         errors: dict[str, str] = {}
         if user_input is not None:
+            mode = user_input.get(CONF_UPDATE_MODE, UPDATE_MODE_POLLING)
+            auto_create = user_input[CONF_AUTO_CREATE] and mode != UPDATE_MODE_PUSH
+            raw_stations = []
             try:
                 api_url = normalize_api_url(user_input[CONF_API_URL])
-                client = GreenFluxApiClient(
-                    async_get_clientsession(self.hass),
-                    api_url,
-                    user_input[CONF_API_TOKEN],
-                )
-                if user_input[CONF_AUTO_CREATE]:
-                    raw_stations = await client.async_get_charge_stations()
-                else:
-                    await client.async_validate()
-                    raw_stations = []
+                if mode != UPDATE_MODE_PUSH:
+                    client = GreenFluxApiClient(
+                        async_get_clientsession(self.hass), api_url, user_input[CONF_API_TOKEN]
+                    )
+                    if auto_create:
+                        raw_stations = await client.async_get_charge_stations()
+                    else:
+                        await client.async_validate()
             except ValueError:
                 errors["base"] = "invalid_url"
             except GreenFluxAuthError:
@@ -108,7 +120,7 @@ class GreenFluxConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self.hass.config_entries.async_entries(DOMAIN)
                 )
                 subentries: list[ConfigSubentryData] = []
-                if user_input[CONF_AUTO_CREATE]:
+                if auto_create:
                     seen: set[str] = set()
                     for raw in raw_stations:
                         charger_id = station_id(raw)
@@ -124,15 +136,16 @@ class GreenFluxConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             )
                         )
                 token = user_input[CONF_API_TOKEN].strip()
-                if user_input[CONF_AUTO_CREATE]:
+                if auto_create:
                     store_station_snapshot(self.hass, api_url, token, raw_stations)
                 return self.async_create_entry(
                     title=f"Platform {platform_number}",
                     data={
                         CONF_API_URL: api_url,
                         CONF_API_TOKEN: token,
-                        CONF_AUTO_CREATE: user_input[CONF_AUTO_CREATE],
+                        CONF_AUTO_CREATE: auto_create,
                         CONF_PLATFORM_NUMBER: platform_number,
+                        CONF_UPDATE_MODE: mode,
                     },
                     subentries=subentries,
                 )
@@ -146,6 +159,11 @@ class GreenFluxConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     TextSelectorConfig(type=TextSelectorType.PASSWORD)
                 ),
                 vol.Required(CONF_AUTO_CREATE, default=False): BooleanSelector(),
+                vol.Required(CONF_UPDATE_MODE, default=UPDATE_MODE_POLLING): vol.In({
+                    UPDATE_MODE_POLLING: "Polling",
+                    UPDATE_MODE_PUSH: "Push only",
+                    UPDATE_MODE_SHADOW: "Polling with push comparison",
+                }),
             }
         )
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
@@ -165,12 +183,11 @@ class GreenFluxConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         entry = self._get_reauth_entry()
         if user_input is not None:
             try:
-                client = GreenFluxApiClient(
-                    async_get_clientsession(self.hass),
-                    entry.data[CONF_API_URL],
-                    user_input[CONF_API_TOKEN],
-                )
-                await client.async_validate()
+                if entry.options.get(CONF_UPDATE_MODE, entry.data.get(CONF_UPDATE_MODE)) != UPDATE_MODE_PUSH:
+                    client = GreenFluxApiClient(
+                        async_get_clientsession(self.hass), entry.data[CONF_API_URL], user_input[CONF_API_TOKEN]
+                    )
+                    await client.async_validate()
             except GreenFluxAuthError:
                 errors["base"] = "invalid_auth"
             except GreenFluxRateLimitError:
@@ -196,6 +213,32 @@ class GreenFluxConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
 
+class GreenFluxOptionsFlow(config_entries.OptionsFlow):
+    """Configure how this platform receives its telemetry."""
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if user_input is not None:
+            return self.async_create_entry(title="", data={**self.config_entry.options, **user_input})
+        entry = self.config_entry
+        mode = entry.options.get(CONF_UPDATE_MODE, entry.data.get(CONF_UPDATE_MODE, UPDATE_MODE_POLLING))
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema({
+                vol.Required(CONF_UPDATE_MODE, default=mode): vol.In({
+                    UPDATE_MODE_POLLING: "Polling",
+                    UPDATE_MODE_PUSH: "Push only",
+                    UPDATE_MODE_SHADOW: "Polling with push comparison",
+                }),
+                vol.Required(CONF_NOTIFICATION_POLL_SECONDS, default=entry.options.get(
+                    CONF_NOTIFICATION_POLL_SECONDS, 60
+                )): vol.All(vol.Coerce(int), vol.Range(min=15, max=3600)),
+                vol.Required(CONF_METER_POLL_SECONDS, default=entry.options.get(
+                    CONF_METER_POLL_SECONDS, 60
+                )): vol.All(vol.Coerce(int), vol.Range(min=15, max=3600)),
+            }),
+        )
+
+
 class GreenFluxChargerSubentryFlow(ConfigSubentryFlow):
     """Add a charge station under an existing GreenFlux platform."""
 
@@ -212,41 +255,38 @@ class GreenFluxChargerSubentryFlow(ConfigSubentryFlow):
                 for subentry in config_entry.subentries.values()
                 if subentry.subentry_type == SUBENTRY_TYPE_CHARGER
             }
-            if charger_id in existing:
+            if not charger_id:
+                errors["base"] = "charger_not_found"
+            elif charger_id in existing:
                 errors["base"] = "already_configured"
             else:
-                client = GreenFluxApiClient(
-                    async_get_clientsession(self.hass),
-                    config_entry.data[CONF_API_URL],
-                    config_entry.data[CONF_API_TOKEN],
-                )
-                try:
-                    raw_station = await client.async_get_charge_station(charger_id)
-                    station = normalize_station(raw_station)
-                except GreenFluxNotFoundError:
-                    errors["base"] = "charger_not_found"
-                except GreenFluxAuthError:
-                    errors["base"] = "invalid_auth"
-                except GreenFluxRateLimitError:
-                    errors["base"] = "rate_limited"
-                except GreenFluxError:
-                    errors["base"] = "cannot_connect"
-                except ValueError:
-                    errors["base"] = "charger_not_found"
-                else:
-                    store_station_snapshot(
-                        self.hass,
-                        config_entry.data[CONF_API_URL],
-                        config_entry.data[CONF_API_TOKEN],
-                        [raw_station],
-                    )
-                    platform_number = int(
-                        config_entry.data.get(CONF_PLATFORM_NUMBER, 1)
-                    )
+                mode = config_entry.options.get(CONF_UPDATE_MODE, config_entry.data.get(CONF_UPDATE_MODE))
+                if mode != UPDATE_MODE_PUSH:
+                    try:
+                        client = GreenFluxApiClient(
+                            async_get_clientsession(self.hass), config_entry.data[CONF_API_URL],
+                            config_entry.data[CONF_API_TOKEN],
+                        )
+                        raw_station = await client.async_get_charge_station(charger_id)
+                        charger_id = normalize_station(raw_station).charger_id
+                    except (GreenFluxNotFoundError, ValueError):
+                        errors["base"] = "charger_not_found"
+                    except GreenFluxAuthError:
+                        errors["base"] = "invalid_auth"
+                    except GreenFluxRateLimitError:
+                        errors["base"] = "rate_limited"
+                    except GreenFluxError:
+                        errors["base"] = "cannot_connect"
+                    else:
+                        store_station_snapshot(
+                            self.hass, config_entry.data[CONF_API_URL], config_entry.data[CONF_API_TOKEN], [raw_station],
+                        )
+                if not errors:
+                    platform_number = int(config_entry.data.get(CONF_PLATFORM_NUMBER, 1))
                     return self.async_create_entry(
-                        title=charger_name(platform_number, station.charger_id),
-                        data={CONF_CHARGER_ID: station.charger_id},
-                        unique_id=charger_prefix(platform_number, station.charger_id),
+                        title=charger_name(platform_number, charger_id),
+                        data={CONF_CHARGER_ID: charger_id},
+                        unique_id=charger_prefix(platform_number, charger_id),
                     )
 
         return self.async_show_form(

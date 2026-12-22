@@ -4,12 +4,24 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
+import logging
+import math
 import re
 from typing import Any
 
 from .const import DEFAULT_STATUS, STATUS_OPTIONS
+
+_LOGGER = logging.getLogger(__name__)
+
+CHARGING_STATES = {
+    "available": "available", "preparing": "preparing", "evconnected": "preparing",
+    "charging": "charging", "suspendedev": "suspended_ev", "suspendedevse": "suspended_evse",
+    "finishing": "finishing", "idle": "finishing", "reserved": "reserved",
+    "unavailable": "unavailable", "inoperative": "unavailable", "faulted": "faulted",
+    "outoforder": "faulted",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +65,37 @@ class GreenFluxStation:
     sockets: tuple[GreenFluxSocket, ...]
     raw: Mapping[str, Any] = field(repr=False)
 
+    @property
+    def meter_sample_interval(self) -> int | None:
+        value = _number(_meter_setting(self.raw, "MeterValueSampleInterval"))
+        if value is not None and math.isfinite(value) and value >= 0:
+            return int(value)
+        return None
+
+    @property
+    def meter_sampled_data(self) -> str | None:
+        return _text(_meter_setting(self.raw, "MeterValuesSampledData"))
+
+
+@dataclass(slots=True)
+class SocketMeterState:
+    """Measurements ordered independently by measurand and phase."""
+
+    samples: dict[str, tuple[datetime, dict[str, float]]] = field(default_factory=dict)
+    session_id: str | None = None
+    session_at: datetime | None = None
+
+    def aggregate(self, measurand: str) -> float | None:
+        sample = self.samples.get(measurand)
+        if sample is None:
+            return None
+        values = sample[1]
+        if "" in values:
+            return values[""]
+        if measurand in {"poweractiveimport", "energyactiveimportregister", "poweroffered"}:
+            return sum(values.values())
+        return None
+
 
 @dataclass(slots=True)
 class SocketRuntimeState:
@@ -61,14 +104,124 @@ class SocketRuntimeState:
     tag_id: str | None = None
     last_tag_id: str | None = None
     transaction_id: str | None = None
-    session_id: str | None = None
+    notification_session_id: str | None = None
     status: str | None = None
+    ocpp_status: str | None = None
+    transaction_charging_state: str | None = None
     state_of_charge: float | None = None
-    current_power_w: float | None = None
-    energy_kwh: float | None = None
-    meter_updated_at: datetime | None = None
     started_at: datetime | None = None
+    stopped_at: datetime | None = None
+    stopped_session_id: str | None = None
+    status_at: datetime | None = None
+    ocpi_status_at: datetime | None = None
+    ocpi_status: str | None = None
+    ocpi_session_at: datetime | None = None
+    ocpi_session_id: str | None = None
+    session_energy_kwh: float | None = None
+    ocpi_soc: float | None = None
+    transaction_at: datetime | None = None
     updated_at: datetime | None = None
+    meter: SocketMeterState = field(default_factory=SocketMeterState)
+
+    @property
+    def charging_state(self) -> str:
+        status = _norm(self.ocpp_status or "")
+        if status in {"", "occupied"}:
+            status = self.transaction_charging_state or status
+        ocpp_time = max(filter(None, (self.status_at, self.transaction_at)), default=None)
+        if self.ocpi_status_at and (ocpp_time is None or self.ocpi_status_at - ocpp_time > timedelta(minutes=5)):
+            status = _norm(self.ocpi_status or "")
+        return CHARGING_STATES.get(status, "unknown")
+
+    @property
+    def live_status(self) -> str | None:
+        if self.ocpi_status and (
+            self.status_at is None
+            or self.ocpi_status_at - self.status_at > timedelta(minutes=5)
+        ):
+            return normalize_status(self.ocpi_status)
+        return self.status
+
+    @property
+    def reported_soc(self) -> float | None:
+        if self.charging_state == "available":
+            measured = self.meter.samples.get("soc")
+            if self.status_at is not None and (
+                (measured is None or measured[0] <= self.status_at)
+                and (self.started_at is None or self.started_at <= self.status_at)
+            ):
+                return None
+            if self.status_at is None:
+                return None
+        measured = self.meter.samples.get("soc")
+        if measured and (self.stopped_at is None or measured[0] > self.stopped_at) and (
+            self.transaction_at is None or measured[0] >= self.transaction_at
+            or self.state_of_charge is None
+        ):
+            return self.meter.aggregate("soc")
+        if self.state_of_charge is not None:
+            return self.state_of_charge
+        return self.ocpi_soc if self.ocpi_session_id else None
+
+    @property
+    def session_id(self) -> str | None:
+        if self.meter.session_at and self.meter.session_id != self.stopped_session_id and (
+            self.stopped_at is None or self.meter.session_at > self.stopped_at
+        ) and (self.started_at is None or self.meter.session_at >= self.started_at):
+            return self.notification_session_id or self.meter.session_id
+        if self.notification_session_id:
+            return self.notification_session_id
+        if self.stopped_at is None or (self.ocpi_session_at and self.ocpi_session_at > self.stopped_at):
+            return self.ocpi_session_id
+        return None
+
+    def stop(self, timestamp: datetime) -> None:
+        """Close the transaction without erasing a newer MeterValue session."""
+        if self.stopped_at != timestamp:
+            self.stopped_session_id = self.notification_session_id or (
+                self.meter.session_id if self.meter.session_at and self.meter.session_at <= timestamp else None
+            ) or (
+                self.ocpi_session_id if self.ocpi_session_at and self.ocpi_session_at <= timestamp else None
+            )
+        self.tag_id = None
+        self.transaction_id = None
+        self.notification_session_id = None
+        self.state_of_charge = None
+        self.transaction_charging_state = None
+        self.stopped_at = self.transaction_at = timestamp
+
+    @property
+    def energy_kwh(self) -> float | None:
+        return self.meter.aggregate("energyactiveimportregister")
+
+    @property
+    def power_updated_at(self) -> datetime | None:
+        sample = self.meter.samples.get("poweractiveimport")
+        return sample[0] if sample else None
+
+    @property
+    def meter_updated_at(self) -> datetime | None:
+        return max((sample[0] for sample in self.meter.samples.values()), default=None)
+
+    def power(self, now: datetime, max_age: timedelta) -> float | None:
+        """Return a fresh reading or a zero inferred from a recent stop."""
+        measured_at = self.power_updated_at
+        if self.stopped_at is not None and (
+            self.started_at is None or self.started_at <= self.stopped_at
+        ) and (measured_at is None or measured_at <= self.stopped_at):
+            if self.charging_state == "charging" and self.status_at and self.status_at > self.stopped_at:
+                return None
+            return 0.0 if now - self.stopped_at <= max_age else None
+        if self.charging_state not in {"charging", "unknown"} and self.status_at is not None and (
+            (measured_at is None or measured_at <= self.status_at)
+            and (self.started_at is None or self.started_at <= self.status_at)
+        ):
+            return 0.0
+        if measured_at is None or now - measured_at > max_age:
+            return None
+        if self.started_at is not None and measured_at < self.started_at:
+            return None
+        return self.meter.aggregate("poweractiveimport")
 
 
 def station_id(raw: Mapping[str, Any]) -> str | None:
@@ -129,7 +282,7 @@ def normalize_station(raw: Mapping[str, Any]) -> GreenFluxStation:
         evse_uid = _text(
             _pick(evse, "uid", "evse_uid", "evseUid", "evse_id", "evseId", "id")
         ) or str(evse_index)
-        evse_id = _text(_pick(evse, "evse_id", "evseId"))
+        evse_id = _text(_pick(evse, "evse_id", "evseId", "ocpp_evse_id", "id"))
         evse_status = normalize_status(_pick(evse, "status", "state"))
         connectors = _mapping_list(_pick(evse, "connectors", "connector"))
         if not connectors:
@@ -247,7 +400,7 @@ def apply_notifications(
     station_sockets: Mapping[str, tuple[GreenFluxSocket, ...]],
 ) -> None:
     """Apply OCPP notifications to in-memory per-socket runtime state."""
-    ordered = sorted(records, key=_created_sort_key)
+    ordered = sorted(records, key=_notification_time)
     for record in ordered:
         charger_id = _text(
             _pick(record, "charge_station_id", "chargeStationId", "chargestation_id")
@@ -262,7 +415,7 @@ def apply_notifications(
         payload = _payload(record)
         evse_uid = _text(
             _pick(record, "evse_id", "evseId", "evse_uid", "evseUid")
-        )
+        ) or _text(_pick(payload, "evseId"))
         connector_id = _text(_pick(payload, "connector_id", "connectorId"))
         if not connector_id:
             evse_obj = _pick(payload, "evse", "Evse")
@@ -271,13 +424,17 @@ def apply_notifications(
                     _pick(evse_obj, "connector_id", "connectorId")
                 )
 
+        if isinstance(evse_obj := _pick(payload, "evse"), Mapping):
+            evse_uid = evse_uid or _text(_pick(evse_obj, "id"))
         transaction_id = _transaction_id(payload)
         targets = _matching_socket_keys(
             station_sockets[charger_id], evse_uid, connector_id
         )
         if (
-            not targets
-            and action_key == "stoptransaction"
+            (not targets or (not evse_uid and connector_id in {None, "0"}))
+            and (action_key == "stoptransaction" or (
+                action_key == "transactionevent" and _norm(_text(_pick(payload, "eventType")) or "") == "ended"
+            ))
             and transaction_id is not None
         ):
             targets = [
@@ -286,37 +443,55 @@ def apply_notifications(
                 if states.get((charger_id, socket.key), SocketRuntimeState()).transaction_id
                 == transaction_id
             ]
-        if not targets:
+        if not targets or (action_key == "statusnotification" and not evse_uid and connector_id is None):
             continue
 
-        created = _parse_datetime(_pick(record, "created", "timestamp"))
+        created = _notification_time(record)
+        if created == datetime.min.replace(tzinfo=timezone.utc):
+            continue
+        if action_key in {"starttransaction", "transactionevent"} and (
+            (not evse_uid and connector_id in {None, "0"} and not (
+                action_key == "transactionevent" and transaction_id and
+                _norm(_text(_pick(payload, "eventType")) or "") == "ended"
+            )) or len(targets) != 1
+        ):
+            continue
         session_id = _text(_find_recursive(record, "session_id", "sessionId"))
 
         if action_key == "starttransaction":
             tag_id = _text(_pick(payload, "id_tag", "idTag", "tag_id", "tagId"))
             for key in targets:
                 state = states.setdefault((charger_id, key), SocketRuntimeState())
+                if state.transaction_at is not None and created <= state.transaction_at:
+                    continue
+                state.notification_session_id = None
+                state.state_of_charge = None
+                state.transaction_charging_state = None
+                state.tag_id = None
+                state.transaction_id = None
+                state.transaction_at = created
                 if tag_id:
                     state.tag_id = tag_id
                     state.last_tag_id = tag_id
                 if transaction_id:
                     state.transaction_id = transaction_id
                 if session_id:
-                    state.session_id = session_id
+                    state.notification_session_id = session_id
                 state.started_at = created or state.started_at
-                state.updated_at = created or state.updated_at
+                state.updated_at = max(state.updated_at or created, created)
             continue
 
         if action_key == "stoptransaction":
             for key in targets:
                 state = states.setdefault((charger_id, key), SocketRuntimeState())
-                state.tag_id = None
-                state.transaction_id = None
-                state.session_id = None
-                state.state_of_charge = None
-                state.current_power_w = 0.0
-                state.started_at = None
-                state.updated_at = created or state.updated_at
+                if state.transaction_at is not None and created < state.transaction_at:
+                    continue
+                if transaction_id and state.transaction_id and transaction_id != state.transaction_id:
+                    continue
+                if not transaction_id and (len(targets) != 1 or (not evse_uid and connector_id in {None, "0"})):
+                    continue
+                state.stop(created)
+                state.updated_at = max(state.updated_at or created, created)
             continue
 
         if action_key == "transactionevent":
@@ -330,37 +505,113 @@ def apply_notifications(
                 tag_id = _text(_pick(token_obj, "id_token", "idToken", "uid"))
             for key in targets:
                 state = states.setdefault((charger_id, key), SocketRuntimeState())
+                if state.transaction_at is not None and created < state.transaction_at:
+                    continue
+                if event_type != "started" and transaction_id and state.transaction_id and transaction_id != state.transaction_id:
+                    continue
+                if event_type != "started" and state.stopped_at == created:
+                    continue
+                state.transaction_at = created
                 if event_type == "ended":
-                    state.tag_id = None
-                    state.transaction_id = None
-                    state.session_id = None
-                    state.state_of_charge = None
-                    state.current_power_w = 0.0
-                    state.started_at = None
+                    state.stop(created)
                 else:
+                    if event_type == "started" and created != state.started_at:
+                        state.tag_id = None
+                        state.transaction_id = None
+                        state.notification_session_id = None
+                        state.state_of_charge = None
+                        state.transaction_charging_state = None
+                    transaction = _pick(payload, "transactionInfo")
+                    if isinstance(transaction, Mapping):
+                        charging_state = _text(_pick(transaction, "chargingState"))
+                        if charging_state:
+                            state.transaction_charging_state = _norm(charging_state)
                     if tag_id:
                         state.tag_id = tag_id
                         state.last_tag_id = tag_id
                     if transaction_id:
                         state.transaction_id = transaction_id
                     if session_id:
-                        state.session_id = session_id
+                        state.notification_session_id = session_id
                     if state_of_charge is not None:
                         state.state_of_charge = state_of_charge
                     if event_type == "started":
                         state.started_at = created or state.started_at
-                state.updated_at = created or state.updated_at
+                state.updated_at = max(state.updated_at or created, created)
             continue
 
         if action_key == "statusnotification":
-            status = normalize_status(
-                _pick(payload, "status", "connector_status", "connectorStatus")
-            )
+            raw_status = _text(_pick(payload, "status", "connector_status", "connectorStatus"))
+            status = normalize_status(raw_status)
             for key in targets:
                 state = states.setdefault((charger_id, key), SocketRuntimeState())
+                if state.status_at is not None and created < state.status_at:
+                    continue
+                state.ocpp_status = raw_status
+                state.status_at = created
                 state.status = status
-                state.updated_at = created or state.updated_at
+                state.updated_at = max(state.updated_at or created, created)
 
+
+
+def apply_session_update(
+    record: Mapping[str, Any],
+    states: dict[tuple[str, str], SocketRuntimeState],
+    stations: Mapping[str, GreenFluxStation],
+) -> None:
+    """Apply a merged OCPI session scoped to one authorized station/EVSE."""
+    station = stations.get(str(record.get("charge_station_id", "")))
+    timestamp = _parse_datetime(record.get("last_updated"))
+    if station is None or timestamp is None:
+        return
+    targets = _matching_socket_keys(
+        station.sockets, _text(record.get("evse_uid")), _text(record.get("connector_id"))
+    )
+    if len(targets) != 1 or not record.get("evse_uid"):
+        return
+    state = states.setdefault((station.charger_id, targets[0]), SocketRuntimeState())
+    if state.ocpi_session_at is not None and timestamp <= state.ocpi_session_at:
+        return
+    session_id = _text(record.get("id"))
+    status = _norm(_text(record.get("status")) or "")
+    if state.started_at is not None and timestamp < state.started_at:
+        return
+    if state.notification_session_id and session_id != state.notification_session_id:
+        return
+    if status in {"completed", "invalid"}:
+        if state.ocpi_session_id and session_id != state.ocpi_session_id:
+            return
+        state.ocpi_session_id = None
+    elif status in {"active", "pending"} and session_id and session_id != state.stopped_session_id:
+        if state.stopped_at is not None and timestamp <= state.stopped_at:
+            return
+        state.ocpi_session_id = session_id
+    else:
+        return
+    state.ocpi_session_at = timestamp
+    state.session_energy_kwh = _number(record.get("kwh"))
+    soc = _number(record.get("state_of_charge"))
+    if soc is not None and 0 <= soc <= 100:
+        state.ocpi_soc = soc
+
+
+def apply_location_status(
+    record: Mapping[str, Any],
+    states: dict[tuple[str, str], SocketRuntimeState],
+    stations: Mapping[str, GreenFluxStation],
+) -> None:
+    """Track OCPI EVSE status as a fallback for recent OCPP status."""
+    station = stations.get(str(record.get("charge_station_id", "")))
+    timestamp = _parse_datetime(record.get("last_updated"))
+    evse_uid = _text(record.get("evse_uid"))
+    raw_status = _text(record.get("status"))
+    if station is None or timestamp is None or not evse_uid or not raw_status:
+        return
+    for key in _matching_socket_keys(station.sockets, evse_uid, _text(record.get("connector_id"))):
+        state = states.setdefault((station.charger_id, key), SocketRuntimeState())
+        if state.ocpi_status_at is None or timestamp > state.ocpi_status_at:
+            state.ocpi_status = raw_status
+            state.ocpi_status_at = timestamp
 
 
 def apply_meter_values(
@@ -368,137 +619,59 @@ def apply_meter_values(
     states: dict[tuple[str, str], SocketRuntimeState],
     station_sockets: Mapping[str, tuple[GreenFluxSocket, ...]],
 ) -> None:
-    """Apply the latest EVSE MeterValues to per-socket runtime state."""
-    samples: dict[
-        tuple[str, str, str, datetime],
-        list[tuple[str | None, float]],
-    ] = {}
-    latest_sessions: dict[tuple[str, str], tuple[datetime, str]] = {}
-
+    """Apply EVSE readings without attributing station totals to sockets."""
     for record in records:
-        charger_id = _text(
-            _pick(record, "charge_station_id", "chargeStationId", "chargestation_id")
-        )
+        charger_id = _text(_pick(record, "charge_station_id", "chargeStationId"))
         if not charger_id or charger_id not in station_sockets:
             continue
-
-        evse_id = _text(_pick(record, "evse_id", "evseId", "evse_uid", "evseUid"))
+        meter_type = _norm(_text(_pick(record, "meter_type")) or "")
+        if meter_type in {"s0", "0"}:
+            continue
+        evse_id = _text(_pick(record, "evse_id", "evseUid"))
         connector_id = _text(_pick(record, "connector_id", "connectorId"))
-        targets = _matching_meter_socket_keys(
-            station_sockets[charger_id], evse_id, connector_id
-        )
-        if not targets:
+        if connector_id == "0" or (not evse_id and not connector_id):
             continue
-
-        measurand = (_text(_pick(record, "measurand")) or "").casefold()
-        if measurand not in {"poweractiveimport", "energyactiveimportregister"}:
+        targets = _matching_socket_keys(station_sockets[charger_id], evse_id, connector_id)
+        if len(targets) != 1:
+            _LOGGER.debug("Ignoring GreenFlux meter value with unresolved EVSE/connector")
             continue
-
-        value = _number(_pick(record, "value"))
-        timestamp = _parse_datetime(
-            _first_non_none(_pick(record, "timestamp"), _pick(record, "created"))
-        )
-        if value is None or timestamp is None:
+        timestamp = _parse_datetime(_pick(record, "timestamp")) or _parse_datetime(_pick(record, "created"))
+        if timestamp is None:
             continue
-        if timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
-        else:
-            timestamp = timestamp.astimezone(timezone.utc)
-
-        unit = (_text(_pick(record, "unit")) or "").casefold()
-        normalized = _normalize_meter_value(measurand, value, unit)
-        if normalized is None:
-            continue
-        phase = _text(_pick(record, "phase"))
+        state = states.setdefault((charger_id, targets[0]), SocketRuntimeState())
         session_id = _text(_pick(record, "session_id", "sessionId"))
-        for socket_key in targets:
-            samples.setdefault(
-                (charger_id, socket_key, measurand, timestamp), []
-            ).append((phase, normalized))
-            if session_id:
-                session_key = (charger_id, socket_key)
-                previous_session = latest_sessions.get(session_key)
-                if previous_session is None or timestamp >= previous_session[0]:
-                    latest_sessions[session_key] = (timestamp, session_id)
+        if session_id and (state.meter.session_at is None or timestamp > state.meter.session_at):
+            state.meter.session_id = session_id
+            state.meter.session_at = timestamp
 
-    latest: dict[tuple[str, str, str], tuple[datetime, float]] = {}
-    for (charger_id, socket_key, measurand, timestamp), values in samples.items():
-        aggregate = _aggregate_meter_sample(values)
-        if aggregate is None:
+        measurand = _norm(_text(_pick(record, "measurand")) or "")
+        value = _number(_pick(record, "value"))
+        unit = (_text(_pick(record, "unit")) or "").casefold()
+        factor = _METER_UNITS.get(measurand, {}).get(unit)
+        if value is None or factor is None or not math.isfinite(value * factor):
             continue
-        key = (charger_id, socket_key, measurand)
-        previous = latest.get(key)
-        if previous is None or timestamp >= previous[0]:
-            latest[key] = (timestamp, aggregate)
-
-    for (charger_id, socket_key, measurand), (timestamp, value) in latest.items():
-        state = states.setdefault((charger_id, socket_key), SocketRuntimeState())
-        if measurand == "poweractiveimport":
-            state.current_power_w = value
-        else:
-            state.energy_kwh = value
-        if state.meter_updated_at is None or timestamp >= state.meter_updated_at:
-            state.meter_updated_at = timestamp
-
-    for (charger_id, socket_key), (timestamp, session_id) in latest_sessions.items():
-        state = states.setdefault((charger_id, socket_key), SocketRuntimeState())
-        state.session_id = session_id
-        if state.meter_updated_at is None or timestamp >= state.meter_updated_at:
-            state.meter_updated_at = timestamp
+        phase = (_text(_pick(record, "phase")) or "").casefold()
+        if phase in {"none", "total"}:
+            phase = ""
+        previous = state.meter.samples.get(measurand)
+        if previous is None or timestamp > previous[0]:
+            state.meter.samples[measurand] = (timestamp, {phase: value * factor})
+        elif timestamp == previous[0]:
+            previous[1].setdefault(phase, value * factor)
 
 
-def _matching_meter_socket_keys(
-    sockets: tuple[GreenFluxSocket, ...],
-    evse_id: str | None,
-    connector_id: str | None,
-) -> list[str]:
-    """Resolve a MeterValue to sockets using either EVSE ID representation."""
-    matches = list(sockets)
-    if evse_id:
-        matches = [
-            item
-            for item in matches
-            if evse_id in {item.evse_uid, item.evse_id}
-        ]
-        if not matches:
-            return []
-    if connector_id and connector_id != "0":
-        matches = [item for item in matches if item.connector_id == connector_id]
-        if not matches:
-            return []
-    return [item.key for item in matches]
-
-
-def _normalize_meter_value(measurand: str, value: float, unit: str) -> float | None:
-    """Normalize power to watts and cumulative energy to kWh."""
-    if measurand == "poweractiveimport":
-        factors = {"": 1.0, "w": 1.0, "kw": 1000.0, "mw": 1_000_000.0}
-        factor = factors.get(unit)
-        return value * factor if factor is not None else None
-    if measurand == "energyactiveimportregister":
-        factors = {"wh": 0.001, "kwh": 1.0, "mwh": 1000.0}
-        factor = factors.get(unit)
-        return value * factor if factor is not None else None
-    return None
-
-
-def _aggregate_meter_sample(values: list[tuple[str | None, float]]) -> float | None:
-    """Prefer an aggregate meter value; otherwise sum phase-specific values."""
-    if not values:
-        return None
-    aggregate = [
-        value
-        for phase, value in values
-        if phase is None or phase.casefold() in {"", "none", "total"}
-    ]
-    if aggregate:
-        return aggregate[-1]
-
-    per_phase: dict[str, float] = {}
-    for phase, value in values:
-        if phase:
-            per_phase[phase.casefold()] = value
-    return sum(per_phase.values()) if per_phase else None
+_METER_UNITS = {
+    "poweractiveimport": {"": 1, "w": 1, "kw": 1000, "mw": 1_000_000},
+    "energyactiveimportregister": {"": 0.001, "wh": 0.001, "kwh": 1, "mwh": 1000},
+    "poweroffered": {"w": 1, "kw": 1000, "mw": 1_000_000},
+    "currentimport": {"a": 1, "ma": 0.001},
+    "currentoffered": {"a": 1, "ma": 0.001},
+    "voltage": {"v": 1, "kv": 1000},
+    "soc": {"percent": 1, "%": 1},
+    "temperature": {"celsius": 1, "c": 1},
+    "frequency": {"hz": 1},
+    "powerfactor": {"": 1},
+}
 
 
 def _next_status_schedule(
@@ -660,18 +833,33 @@ def _payload(record: Mapping[str, Any]) -> Mapping[str, Any]:
     return {}
 
 
-def _created_sort_key(record: Mapping[str, Any]) -> str:
-    value = _pick(record, "created", "timestamp")
-    return str(value or "")
+def _notification_time(record: Mapping[str, Any]) -> datetime:
+    return (
+        _parse_datetime(_pick(_payload(record), "timestamp"))
+        or _parse_datetime(_pick(record, "timestamp", "created"))
+        or datetime.min.replace(tzinfo=timezone.utc)
+    )
 
 
 def _parse_datetime(value: Any) -> datetime | None:
     if not isinstance(value, str):
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
     except ValueError:
         return None
+
+
+def _meter_setting(raw: Mapping[str, Any], key: str) -> Any:
+    direct = _find_recursive(raw, key)
+    if direct is not None:
+        return direct
+    configuration = _find_recursive(raw, "configurationKey", "configuration")
+    for item in _mapping_list(configuration):
+        if _norm(_text(_pick(item, "key", "name")) or "") == _norm(key):
+            return _pick(item, "value")
+    return None
 
 
 def _metadata_text(raw: Mapping[str, Any], *names: str) -> str | None:

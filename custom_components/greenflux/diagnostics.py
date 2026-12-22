@@ -17,7 +17,22 @@ async def async_get_config_entry_diagnostics(
     del hass
     station_data = entry.runtime_data.station_coordinator.data or {}
     notification_data = entry.runtime_data.notification_coordinator.data
+    api = entry.runtime_data.api
+    meter = entry.runtime_data.meter_coordinator
     return {
+        "mode": entry.runtime_data.update_mode,
+        "push": entry.runtime_data.push_diagnostics,
+        "api": {
+            "requests": dict(api.request_counts),
+            "last_success": api.last_success,
+            "rate_limit_count": api.rate_limit_count,
+            "cooldown_seconds": api.cooldown_seconds,
+        },
+        "meter_last_received": meter.last_received.isoformat() if meter.last_received else None,
+        "meter_last_query_end": (
+            notification_data.last_meter_query_end.isoformat()
+            if notification_data and notification_data.last_meter_query_end else None
+        ),
         "config": {
             "api_url": entry.data.get(CONF_API_URL),
             "auto_create": entry.data.get(CONF_AUTO_CREATE, False),

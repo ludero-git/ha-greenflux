@@ -13,6 +13,13 @@ CONF_API_TOKEN = "api_token"
 CONF_AUTO_CREATE = "auto_create"
 CONF_CHARGER_ID = "charger_id"
 CONF_PLATFORM_NUMBER = "platform_number"
+CONF_UPDATE_MODE = "update_mode"
+CONF_METER_POLL_SECONDS = "meter_poll_seconds"
+CONF_NOTIFICATION_POLL_SECONDS = "notification_poll_seconds"
+UPDATE_MODE_POLLING = "polling"
+UPDATE_MODE_PUSH = "push"
+UPDATE_MODE_SHADOW = "shadow"
+POWER_MAX_AGE = timedelta(minutes=10)
 
 SUBENTRY_TYPE_CHARGER = "charger"
 

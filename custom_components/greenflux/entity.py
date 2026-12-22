@@ -49,6 +49,9 @@ class GreenFluxSocketEntity(CoordinatorEntity[GreenFluxStationCoordinator]):
                 self.async_write_ha_state
             )
         )
+        self.async_on_remove(
+            self.entry.runtime_data.meter_coordinator.async_add_listener(self.async_write_ha_state)
+        )
 
     @property
     def available(self) -> bool:

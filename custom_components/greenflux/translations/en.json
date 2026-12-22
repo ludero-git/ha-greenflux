@@ -21,9 +21,10 @@
                 "data": {
                     "api_token": "GreenFlux API token",
                     "api_url": "GreenFlux API URL",
-                    "auto_create": "Automatically add all chargers"
+                    "auto_create": "Automatically add all chargers",
+                    "update_mode": "Data source"
                 },
-                "description": "Connect to a GreenFlux CPO platform. Automatic charger creation is disabled by default. Enabling it reads the complete charger list during setup and may consume more API capacity on large platforms.",
+                "description": "Connect to a GreenFlux CPO platform. Automatic charger creation is disabled by default. Enabling it reads the complete charger list during setup and may consume more API capacity on large platforms. In Push only, add station IDs manually. The event producer supplies station and telemetry data.",
                 "title": "Connect to GreenFlux"
             }
         }
@@ -115,6 +116,48 @@
             },
             "voltage": {
                 "name": "Voltage"
+            },
+            "live_power_offered": {
+                "name": "Offered power"
+            },
+            "live_current": {
+                "name": "Actual current"
+            },
+            "live_current_offered": {
+                "name": "Offered current"
+            },
+            "live_voltage": {
+                "name": "Actual voltage"
+            },
+            "temperature": {
+                "name": "Temperature"
+            },
+            "frequency": {
+                "name": "Frequency"
+            },
+            "power_factor": {
+                "name": "Power factor"
+            },
+            "charging_state": {
+                "name": "Charging state",
+                "state": {
+                    "available": "Available",
+                    "preparing": "Preparing",
+                    "charging": "Charging",
+                    "suspended_ev": "Suspended ev",
+                    "suspended_evse": "Suspended evse",
+                    "finishing": "Finishing",
+                    "reserved": "Reserved",
+                    "unavailable": "Unavailable",
+                    "faulted": "Faulted",
+                    "unknown": "Unknown"
+                }
+            },
+            "meter_value_sample_interval": {
+                "name": "MeterValueSampleInterval"
+            },
+            "meter_values_sampled_data": {
+                "name": "MeterValuesSampledData"
             }
         }
     },
@@ -234,5 +277,23 @@
             "name": "Unlock connector"
         }
     },
-    "title": "GreenFlux"
+    "title": "GreenFlux",
+    "issues": {
+        "push_data_stale": {
+            "title": "GreenFlux push data is stale",
+            "description": "Check the GreenFlux event producer for {entry}. A charging socket or the event connection stopped receiving fresh data."
+        }
+    },
+    "options": {
+        "step": {
+            "init": {
+                "title": "GreenFlux updates",
+                "data": {
+                    "update_mode": "Data source",
+                    "meter_poll_seconds": "MeterValues polling interval in seconds",
+                    "notification_poll_seconds": "Notification polling interval in seconds"
+                }
+            }
+        }
+    }
 }

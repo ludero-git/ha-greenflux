@@ -115,6 +115,27 @@
             },
             "voltage": {
                 "name": "Voltage"
+            },
+            "live_power_offered": {
+                "name": "Offered power"
+            },
+            "live_current": {
+                "name": "Actual current"
+            },
+            "live_current_offered": {
+                "name": "Offered current"
+            },
+            "live_voltage": {
+                "name": "Actual voltage"
+            },
+            "temperature": {
+                "name": "Temperature"
+            },
+            "frequency": {
+                "name": "Frequency"
+            },
+            "power_factor": {
+                "name": "Power factor"
             }
         }
     },

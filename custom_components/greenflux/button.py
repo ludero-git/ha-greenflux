@@ -183,7 +183,7 @@ class GreenFluxStopButton(GreenFluxSocketButton):
 
         state = self.runtime_state
         session_id = state.session_id
-        if not session_id:
+        if not session_id and not self.entry.runtime_data.push:
             try:
                 session_id = await self.entry.runtime_data.api.async_find_recent_session_id(
                     charger_id=self.charger_id,
@@ -194,7 +194,7 @@ class GreenFluxStopButton(GreenFluxSocketButton):
             except GreenFluxError as err:
                 raise HomeAssistantError(str(err)) from err
             if session_id:
-                state.session_id = session_id
+                state.notification_session_id = session_id
 
         if not session_id:
             raise HomeAssistantError(
