@@ -129,7 +129,9 @@ class SocketRuntimeState:
         if status in {"", "occupied"}:
             status = self.transaction_charging_state or status
         ocpp_time = max(filter(None, (self.status_at, self.transaction_at)), default=None)
-        if self.ocpi_status_at and (ocpp_time is None or self.ocpi_status_at - ocpp_time > timedelta(minutes=5)):
+        if self.ocpi_status_at and (
+            not status or ocpp_time is None or self.ocpi_status_at - ocpp_time > timedelta(minutes=5)
+        ):
             status = _norm(self.ocpi_status or "")
         return CHARGING_STATES.get(status, "unknown")
 
@@ -204,17 +206,22 @@ class SocketRuntimeState:
         return max((sample[0] for sample in self.meter.samples.values()), default=None)
 
     def power(self, now: datetime, max_age: timedelta) -> float | None:
-        """Return a fresh reading or a zero inferred from a recent stop."""
+        """Return a fresh reading or a zero inferred from a stop or idle status."""
         measured_at = self.power_updated_at
         if self.stopped_at is not None and (
             self.started_at is None or self.started_at <= self.stopped_at
         ) and (measured_at is None or measured_at <= self.stopped_at):
             if self.charging_state == "charging" and self.status_at and self.status_at > self.stopped_at:
                 return None
-            return 0.0 if now - self.stopped_at <= max_age else None
-        if self.charging_state not in {"charging", "unknown"} and self.status_at is not None and (
-            (measured_at is None or measured_at <= self.status_at)
-            and (self.started_at is None or self.started_at <= self.status_at)
+            return 0.0
+        status_time = self.status_at
+        if self.ocpi_status_at and (
+            status_time is None or self.ocpi_status_at - status_time > timedelta(minutes=5)
+        ):
+            status_time = self.ocpi_status_at
+        if self.charging_state not in {"charging", "unknown"} and status_time is not None and (
+            (measured_at is None or measured_at <= status_time)
+            and (self.started_at is None or self.started_at <= status_time)
         ):
             return 0.0
         if measured_at is None or now - measured_at > max_age:
@@ -797,6 +804,8 @@ def _matching_socket_keys(
         ]
         if not matches:
             return []
+        if len(matches) == 1:
+            return [matches[0].key]
     if connector_id and connector_id != "0":
         matches = [item for item in matches if item.connector_id == connector_id]
         if not matches:
@@ -846,6 +855,8 @@ def _parse_datetime(value: Any) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.year < 2000:
+            return None
         return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
     except ValueError:
         return None
